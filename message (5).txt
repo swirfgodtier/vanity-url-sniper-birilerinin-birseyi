@@ -1,0 +1,281 @@
+import tls from 'tls';
+import http2 from 'http2';
+import WebSocket from 'ws';
+import fs from 'fs';
+
+const config = JSON.parse(fs.readFileSync('config.json', 'utf8'));
+const LISTENER_TOKEN = config.listener_token;
+const DISCORD_HOST = 'canary.discord.com';
+const DISCORD_IP = '162.159.135.232';
+
+const TLS_SESSION_COUNT = 1;
+const TLS_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36';
+const TLS_SP = 'eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIiwiZGV2aWNlIjoiIiwic3lzdGVtX2xvY2FsZSI6ImVuLVVTIiwiYnJvd3Nlcl91c2VyX2FnZW50IjoiTW96aWxsYS81LjAgKFdpbmRvd3MgTlQgMTAuMDsgV2luNjQ7IHg2NCkgQXBwbGVXZWJLaXQvNTM3LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgQ2hyb21lLzEzMi4wLjAuMCBTYWZhcmkvNTM3LjM2IiwiYnJvd3Nlcl92ZXJzaW9uIjoiMTMyIiwib3NfdmVyc2lvbiI6IjEwIiwicmVmZXJyZXIiOiIiLCJyZWZlcnJpbmdfZG9tYWluIjoiIiwicmVsZWFzZV9jaGFubmVsIjoic3RhYmxlIiwiY2xpZW50X2J1aWxkX251bWJlciI6MzQ1Njc4fQ==';
+
+const H2_SESSION_COUNT = 1;
+const H2_UA = 'Mozilla/5.0';
+const H2_SP = 'eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIiwiY2xpZW50X2J1aWxkX251bWJlciI6MzQ1Njc4LCJyZWxlYXNlX2NoYW5uZWwiOiJzdGFibGUifQ==';
+
+const noop = () => { };
+let sniped = false;
+
+const patchers = config.patchers.map(p => ({
+    token: p.token,
+    guild_id: p.guild_id,
+    password: p.password,
+    mfa: '',
+    tlsSockets: [],
+    tlsReqs: new Map(),
+    h2Sessions: [],
+}));
+
+function mfaRequest(method, path, token, bodyStr) {
+    return new Promise((resolve) => {
+        const socket = tls.connect({ host: DISCORD_IP, port: 443, servername: DISCORD_HOST, minVersion: 'TLSv1.3' });
+        socket.setNoDelay(true);
+        const raw =
+            `${method} ${path} HTTP/1.1\r\n` +
+            `Host: ${DISCORD_HOST}\r\n` +
+            `Authorization: ${token}\r\n` +
+            `User-Agent: Chrome/124\r\n` +
+            `X-Super-Properties: eyJicm93c2VyIjoiQ2hyb21lIiwiYnJvd3Nlcl91c2VyX2FnZW50IjoiQ2hyb21lIiwiY2xpZW50X2J1aWxkX251bWJlciI6MzU1NjI0fQ==\r\n` +
+            `Content-Type: application/json\r\n` +
+            `Content-Length: ${Buffer.byteLength(bodyStr)}\r\n` +
+            `Connection: close\r\n\r\n` + bodyStr;
+        let response = '', resolved = false;
+        socket.on('connect', () => socket.write(raw));
+        socket.on('data', c => response += c.toString());
+        const done = () => {
+            if (resolved) return;
+            resolved = true;
+            try { socket.destroy(); } catch { }
+            const sc = parseInt((response.match(/HTTP\/1\.1 (\d{3})/) || [])[1] || '0', 10);
+            const idx = response.indexOf('\r\n\r\n');
+            let body = idx !== -1 ? response.slice(idx + 4) : '';
+            if (/transfer-encoding:\s*chunked/i.test(response.slice(0, idx))) {
+                let d = '', r = body;
+                while (r.length) {
+                    const e = r.indexOf('\r\n');
+                    if (e === -1) break;
+                    const s = parseInt(r.slice(0, e), 16);
+                    if (!s) break;
+                    d += r.slice(e + 2, e + 2 + s);
+                    r = r.slice(e + 2 + s + 2);
+                }
+                body = d;
+            }
+            resolve({ statusCode: sc, body });
+        };
+        socket.on('end', done);
+        socket.on('close', done);
+        socket.on('error', () => { if (!resolved) { resolved = true; try { socket.destroy(); } catch { } resolve({ statusCode: 0, body: '' }); } });
+    });
+}
+
+async function fetchMfa(p) {
+    let r = await mfaRequest('PATCH', `/api/v9/guilds/${p.guild_id}/vanity-url`, p.token, '{"code":"mfa"}');
+    if (r.statusCode === 401) {
+        try {
+            const ticket = JSON.parse(r.body)?.mfa?.ticket;
+            if (ticket) return await finishMfa(p, ticket);
+            console.log(`[MFA-ERR] ${p.token.slice(0, 10)}... ticket yok: ${r.body.substring(0, 200)}`);
+        } catch { }
+    } else {
+        console.log(`[MFA-ERR] ${p.token.slice(0, 10)}... status: ${r.statusCode} ${r.body.substring(0, 200)}`);
+    }
+    return null;
+}
+
+async function finishMfa(p, ticket) {
+    const r = await mfaRequest('POST', '/api/v9/mfa/finish', p.token, JSON.stringify({ ticket, mfa_type: 'password', data: p.password }));
+    if (r.statusCode === 200) {
+        try {
+            const t = JSON.parse(r.body)?.token;
+            if (t) {
+                p.mfa = t;
+                rebuildTlsReqs(p);
+                console.log(`mfa: ${t.slice(0, 10)}...${t.slice(-10)}`);
+                return t;
+            }
+        } catch { }
+    }
+    console.log(`[MFA-ERR] ${p.token.slice(0, 10)}... finish ${r.statusCode}: ${r.body.substring(0, 200)}`);
+    return null;
+}
+
+async function initAllMfa() {
+    for (const p of patchers) await fetchMfa(p);
+    console.log("Tüm MFA token'ları alındı.");
+}
+
+setInterval(async () => {
+    for (const p of patchers) await fetchMfa(p);
+    console.log("MFA token'ları yenilendi.");
+}, 240_000);
+
+function buildTlsReq(p, code) {
+    return Buffer.from(
+        `PATCH /api/v10/guilds/${p.guild_id}/vanity-url HTTP/1.1\r\n` +
+        `Host: ${DISCORD_HOST}\r\n` +
+        `Authorization: ${p.token}\r\n` +
+        `x-discord-mfa-authorization: ${p.mfa}\r\n` +
+        `Content-Type: application/json\r\n` +
+        `User-Agent: ${TLS_UA}\r\n` +
+        `X-Super-Properties: ${TLS_SP}\r\n` +
+        `Content-Length: ${code.length + 11}\r\n` +
+        `Connection: keep-alive\r\n\r\n` +
+        `{"code":"${code}"}`
+    );
+}
+
+function rebuildTlsReqs(p) {
+    for (const [code] of p.tlsReqs) p.tlsReqs.set(code, buildTlsReq(p, code));
+}
+
+function createTlsSocket(p, i) {
+    if (p.tlsSockets[i]) try { p.tlsSockets[i].destroy(); } catch { }
+    const s = tls.connect({ host: DISCORD_IP, port: 443, servername: DISCORD_HOST, minVersion: 'TLSv1.3' });
+    s.setNoDelay(true);
+    s.setKeepAlive(true, 5000);
+    s.on('connect', () => p.tlsSockets[i] = s);
+    s.on('data', d => {
+        if (!d.includes('{')) return;
+        const str = d.toString();
+        const b = str.includes('\r\n\r\n') ? str.split('\r\n\r\n')[1] : str;
+        if (b && b.includes('{')) {
+            try {
+                console.log(`[T]`, JSON.parse(b.slice(b.indexOf('{'), b.lastIndexOf('}') + 1)));
+            } catch { }
+        }
+    });
+    s.on('close', () => { if (p.tlsSockets[i] === s) p.tlsSockets[i] = null; if (!sniped) setTimeout(() => createTlsSocket(p, i), 100); });
+    s.on('error', () => s.destroy());
+}
+
+function createH2Session(p, i) {
+    const session = http2.connect(`https://${DISCORD_HOST}`, { settings: { enablePush: false } });
+    let rc = false;
+    const cleanup = () => {
+        if (p.h2Sessions[i] === session) p.h2Sessions[i] = null;
+        if (!session.destroyed) try { session.destroy(); } catch { }
+        if (!rc && !sniped) { rc = true; setTimeout(() => createH2Session(p, i), 100); }
+    };
+    session.setTimeout(15000, cleanup);
+    session.on('connect', () => p.h2Sessions[i] = session);
+    session.on('goaway', cleanup);
+    session.on('frameError', cleanup);
+    session.on('close', cleanup);
+    session.on('error', cleanup);
+}
+
+function sendSnipe(code) {
+    if (sniped) return;
+    sniped = true;
+    const body = JSON.stringify({ code });
+
+    for (let p = 0; p < patchers.length; p++) {
+        const pt = patchers[p];
+
+        const buf = pt.tlsReqs.get(code) || buildTlsReq(pt, code);
+        for (let i = 0; i < pt.tlsSockets.length; i++) {
+            const s = pt.tlsSockets[i];
+            if (s && !s.destroyed) s.write(buf);
+        }
+
+        const headers = {
+            ':method': 'PATCH',
+            ':path': `/api/v10/guilds/${pt.guild_id}/vanity-url`,
+            ':authority': DISCORD_HOST,
+            ':scheme': 'https',
+            'authorization': pt.token,
+            'content-type': 'application/json',
+            'user-agent': H2_UA,
+            'x-super-properties': H2_SP,
+            'content-length': body.length,
+        };
+        if (pt.mfa) headers['x-discord-mfa-authorization'] = pt.mfa;
+
+        for (let i = 0; i < pt.h2Sessions.length; i++) {
+            const session = pt.h2Sessions[i];
+            if (!session || session.destroyed || session.closed) continue;
+            try {
+                const req = session.request(headers);
+                let res = '';
+                req.on('data', chunk => res += chunk);
+                req.on('end', () => {
+                    try {
+                        console.log(`[H]`, JSON.parse(res));
+                    } catch { }
+                });
+                req.on('error', () => { });
+                req.end(body);
+            } catch { }
+        }
+    }
+}
+
+const vanityPayloads = new Map();
+const IDENTIFY = JSON.stringify({ op: 2, d: { token: LISTENER_TOKEN, intents: 1, properties: { os: 'Windows', browser: 'Chrome' } } });
+
+function startGateway() {
+    const ws = new WebSocket('wss://gateway.discord.gg/?v=10&encoding=json', { skipUTF8Validation: true, perMessageDeflate: false });
+    let hb;
+
+    ws.on('open', () => { if (ws._socket) { ws._socket.setNoDelay(true); ws._socket.setTimeout(0); } });
+
+    ws.on('message', (data) => {
+        if (sniped) return;
+        const msg = JSON.parse(data);
+
+        if (msg.t === 'GUILD_UPDATE') {
+            const c = vanityPayloads.get(msg.d?.id);
+            if (c && c.boosts >= 14 && msg.d?.premium_subscription_count < 14) sendSnipe(c.code);
+        } else if (msg.t === 'READY') {
+            vanityPayloads.clear();
+            for (const g of msg.d.guilds || []) {
+                if (g.vanity_url_code) {
+                    const boosts = g.premium_subscription_count || 0;
+                    vanityPayloads.set(g.id, { code: g.vanity_url_code, boosts });
+                    console.log(`{"swid":"\x1b[90m${g.id}\x1b[0m", "swcode":"\x1b[31m${g.vanity_url_code}\x1b[0m", "boosts": ${boosts}}`);
+                    for (const p of patchers) p.tlsReqs.set(g.vanity_url_code, buildTlsReq(p, g.vanity_url_code));
+                }
+            }
+        } else if (msg.op === 10) {
+            ws.send(IDENTIFY);
+            hb = setInterval(() => ws.send('{"op":1,"d":null}'), msg.d.heartbeat_interval);
+        } else if (msg.op === 7) {
+            ws.terminate();
+        }
+    });
+
+    ws.on('close', () => { clearInterval(hb); if (!sniped) setTimeout(startGateway, 100); });
+    ws.on('error', () => ws.terminate());
+}
+
+setInterval(() => {
+    for (const p of patchers) {
+        p.tlsSockets.forEach(s => s && !s.destroyed && s.write(`OPTIONS / HTTP/1.1\r\nHost: ${DISCORD_HOST}\r\nConnection: keep-alive\r\n\r\n`));
+        p.h2Sessions.forEach(s => {
+            if (s && !s.destroyed && !s.closed) {
+                try {
+                    s.ping(err => { if (err && !s.destroyed) try { s.destroy(); } catch { } });
+                    const r = s.request({ ':method': 'OPTIONS', ':path': '/' });
+                    r.on('error', noop);
+                    r.resume();
+                    r.end();
+                } catch { if (!s.destroyed) try { s.destroy(); } catch { } }
+            }
+        });
+    }
+}, 7000);
+
+async function start() {
+    await initAllMfa();
+    for (const p of patchers) {
+        for (let i = 0; i < TLS_SESSION_COUNT; i++) createTlsSocket(p, i);
+        for (let i = 0; i < H2_SESSION_COUNT; i++) createH2Session(p, i);
+    }
+    startGateway();
+}
+
+start();
